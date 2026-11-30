@@ -698,7 +698,7 @@ async def post_jobs_to_vms_bulk(
     base_url: str,
     job_payloads: List[Dict[str, str]],
     token: Optional[str] = None,
-    send_notifications: bool = False,
+    send_notifications: bool = True,
 ) -> Dict[str, Any]:
     endpoint = "/api/admin/jobs/bulk" if token else "/api/nexus/jobs/bulk"
     headers = ingest_headers(token)
@@ -720,7 +720,7 @@ async def post_jobs_to_vms_bulk_with_retries(
     base_url: str,
     job_payloads: List[Dict[str, str]],
     token: Optional[str] = None,
-    send_notifications: bool = False,
+    send_notifications: bool = True,
     max_retries: int = DEFAULT_POST_MAX_RETRIES,
 ) -> Dict[str, Any]:
     attempt = 0

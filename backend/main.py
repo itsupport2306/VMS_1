@@ -2698,7 +2698,7 @@ class DirectJobCreateRequest(BaseModel):
 
 class BulkDirectJobCreateRequest(BaseModel):
     jobs: List[DirectJobCreateRequest]
-    send_notifications: bool = False
+    send_notifications: Optional[bool] = None
 
 
 class AdminJobDeleteRequest(BaseModel):
@@ -3695,12 +3695,26 @@ async def upload_excel_jobs(
         with open(temporary_path, "wb") as handle:
             handle.write(content)
         new_jobs_count = validate_excel_jobs_file(temporary_path)
+        try:
+            existing_job_ids = {
+                job.id for job in combine_jobs_with_priority(load_manual_jobs(), load_excel_jobs(), [])
+            }
+        except Exception as error:
+            print(f"[JobPosted] Skipping Excel upload alerts because existing jobs could not be checked: {error}")
+            existing_job_ids = None
+        uploaded_jobs = load_excel_jobs_from_file(temporary_path)
         with open(metadata_path, "w", encoding="utf-8") as handle:
             json.dump({"organisation_id": organisation["id"] if organisation else None,
                        "expires_on": expires_on or None}, handle)
         os.replace(temporary_path, file_path)
         clear_excel_jobs_cache()
         all_jobs = load_excel_jobs()
+        new_open_jobs = [
+            job for job in uploaded_jobs
+            if job.id not in existing_job_ids and is_job_open(job.status)
+        ] if existing_job_ids is not None else []
+        if new_open_jobs:
+            queue_job_post_notifications(background_tasks, new_open_jobs, "excel_upload", True)
         if organisation is not None:
             background_tasks.add_task(
                 record_organisation_activity, current_user.email, "jobs_uploaded",
@@ -3792,7 +3806,7 @@ def create_jobs_from_payload_bulk(
             background_tasks,
             stored_jobs,
             "direct_api_bulk",
-            payload.send_notifications,
+            bool(payload.send_notifications),
         )
         return build_bulk_job_response(stored_jobs, failed_jobs, "direct_api_bulk")
     except Exception as e:
@@ -3986,7 +4000,7 @@ def create_nexus_jobs_bulk(
             background_tasks,
             stored_jobs,
             "nexus_api_bulk",
-            payload.send_notifications,
+            payload.send_notifications is not False,
         )
         return build_bulk_job_response(stored_jobs, failed_jobs, "nexus_api_bulk")
     except Exception as e:
