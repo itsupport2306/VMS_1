@@ -14,7 +14,7 @@ A comprehensive Vendor Management System (VMS) that connects to ATS APIs to fetc
 
 ### 2. Job alerts (new jobs)
 - **Email alerts for new jobs**: when an Open job is posted, every vendor whose preferences match is emailed.
-- **Digest emails**: new jobs are queued and sent as one email per user every 5 minutes (`JOB_NOTIFICATION_DIGEST_SECONDS`). A single job uses the "New Job Posted" email.
+- **Digest emails**: new jobs are queued and sent every 5 minutes (`JOB_NOTIFICATION_DIGEST_SECONDS`) in batches of up to 50 jobs per email. A single job uses the "New Job Posted" email.
 - **Personal preferences**: the **Job Alerts** page lets each user pick profession, specialty, job type and state. A job must match every group with a selection. An empty group means "any".
 - **Email on or off**: users can turn job emails off and keep the in-app bell notifications.
 - Only one API worker sends per cycle (MongoDB lease), so users never get duplicates.
@@ -139,7 +139,7 @@ The authenticated submission history view is available from `GET /api/submission
 #### Job Alert Emails
 Users choose the jobs they want to hear about under **Job Alerts** in the sidebar: profession, specialty, job type, and state. A job must match every group where the user made a selection; an empty group means "any", so users who never set preferences keep receiving every new job. Users can also turn job emails off and keep the in-app bell notifications.
 
-Posted Open jobs (from `/api/nexus/jobs`, `/api/nexus/jobs/bulk`, `/api/admin/jobs`, and Excel uploads) are queued in the `job_notification_outbox` collection. Nexus bulk notifications are on by default; send `"send_notifications": false` or run the Nexus sync with `--no-send-notifications` for a backfill. Admin bulk uploads still require `"send_notifications": true`. Excel uploads queue only newly visible Open jobs; re-uploaded IDs and closed jobs do not trigger alerts. Every `JOB_NOTIFICATION_DIGEST_SECONDS` (default 300), one API worker takes a MongoDB lease and sends each user a single email listing the matching jobs queued since the last run. A single matching job uses the original "New Job Posted" email. Each email links to the preferences page (`?view=preferences`). Preferences are stored in the `user_preferences` collection (`DATA_DIR/user_preferences.json` without MongoDB).
+Posted Open jobs (from `/api/nexus/jobs`, `/api/nexus/jobs/bulk`, `/api/admin/jobs`, and Excel uploads) are queued in the `job_notification_outbox` collection. Nexus bulk notifications are on by default; send `"send_notifications": false` or run the Nexus sync with `--no-send-notifications` for a backfill. Admin bulk uploads still require `"send_notifications": true`. Excel uploads queue only newly visible Open jobs; re-uploaded IDs and closed jobs do not trigger alerts. Every `JOB_NOTIFICATION_DIGEST_SECONDS` (default 300), one API worker takes a MongoDB lease and sends matching jobs in numbered email batches of `JOB_NOTIFICATION_EMAIL_BATCH_SIZE` (default 50). Every job in a batch appears in its email table; a single matching job uses the original "New Job Posted" email. Each email links to the preferences page (`?view=preferences`). Preferences are stored in the `user_preferences` collection (`DATA_DIR/user_preferences.json` without MongoDB).
 
 Endpoints: `GET /api/preferences` returns the user's preferences and the selectable values, and `PUT /api/preferences` saves them.
 

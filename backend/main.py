@@ -1217,12 +1217,14 @@ def job_matches_preferences(job_attrs: dict, prefs: dict) -> bool:
 # meant 25 emails to each user, sent serially, and the queue was lost on any
 # restart or redeploy. Jobs now go into a MongoDB outbox. A periodic flush,
 # guarded by a cross-worker lease so only one of the API workers sends, groups
-# everything queued since the last flush into one digest per user, filtered by
+# everything queued since the last flush into complete email batches per user, filtered by
 # that user's preferences.
 # ---------------------------------------------------------------------------
 
 JOB_NOTIFICATION_DIGEST_SECONDS = int(os.getenv("JOB_NOTIFICATION_DIGEST_SECONDS", "300"))
-JOB_NOTIFICATION_DIGEST_MAX_LISTED = int(os.getenv("JOB_NOTIFICATION_DIGEST_MAX_LISTED", "25"))
+JOB_NOTIFICATION_EMAIL_BATCH_SIZE = max(1, int(os.getenv(
+    "JOB_NOTIFICATION_EMAIL_BATCH_SIZE", os.getenv("JOB_NOTIFICATION_DIGEST_MAX_LISTED", "50")
+)))
 JOB_NOTIFICATION_FLUSH_BATCH = int(os.getenv("JOB_NOTIFICATION_FLUSH_BATCH", "500"))
 JOB_NOTIFICATION_SEND_CONCURRENCY = int(os.getenv("JOB_NOTIFICATION_SEND_CONCURRENCY", "4"))
 JOB_NOTIFICATION_LEASE_SECONDS = 15 * 60
@@ -1309,9 +1311,9 @@ def _release_lease(name: str) -> None:
         print(f"[JobDigest] Could not release lease {name}: {e}")
 
 
-def send_job_digest_email(user_email: str, jobs: List[dict]) -> bool:
-    """One email listing every new job that matched this user's preferences."""
-    if len(jobs) == 1:
+def send_job_digest_email(user_email: str, jobs: List[dict], batch_number: int = 1, total_batches: int = 1) -> bool:
+    """Send one complete batch of new jobs that matched this user's preferences."""
+    if len(jobs) == 1 and total_batches == 1:
         job = jobs[0]
         return send_job_posted_notification_email(
             user_email,
@@ -1327,19 +1329,17 @@ def send_job_digest_email(user_email: str, jobs: List[dict]) -> bool:
             ),
         )
 
-    listed = jobs[:JOB_NOTIFICATION_DIGEST_MAX_LISTED]
-    remaining = len(jobs) - len(listed)
+    batch_label = f" (batch {batch_number} of {total_batches})" if total_batches > 1 else ""
     rows = "".join(
         f'''<tr>
                 <td style="padding: 8px; border: 1px solid #ddd;">{html.escape(job["title"])}</td>
                 <td style="padding: 8px; border: 1px solid #ddd;">{html.escape(job.get("specialty") or job.get("profession") or "")}</td>
                 <td style="padding: 8px; border: 1px solid #ddd;">{html.escape(job.get("location") or "")}</td>
             </tr>'''
-        for job in listed
+        for job in jobs
     )
-    more_html = f"<p>…and {remaining} more. Open the portal to see them all.</p>" if remaining else ""
     html_content = f'''
-        <h2>{len(jobs)} New Jobs Posted</h2>
+        <h2>{len(jobs)} New Jobs Posted{batch_label}</h2>
         <p>These newly posted jobs match your job alert preferences and are accepting submissions.</p>
         <table style="border-collapse: collapse; width: 100%; max-width: 640px;">
             <tr>
@@ -1349,7 +1349,6 @@ def send_job_digest_email(user_email: str, jobs: List[dict]) -> bool:
             </tr>
             {rows}
         </table>
-        {more_html}
         <p style="margin-top: 20px;">
             <a href="{html.escape(APP_URL)}" style="padding: 12px 24px; background: #7c3aed; color: white; text-decoration: none; border-radius: 6px;">View Jobs</a>
         </p>
@@ -1358,21 +1357,19 @@ def send_job_digest_email(user_email: str, jobs: List[dict]) -> bool:
             This is an automated notification from the Vendor Management System.
         </p>
     '''
-    text_lines = [f"{len(jobs)} new jobs matching your preferences:"]
-    text_lines += [f"- {job['title']} ({job.get('location') or 'location n/a'})" for job in listed]
-    if remaining:
-        text_lines.append(f"...and {remaining} more.")
+    text_lines = [f"{len(jobs)} new jobs matching your preferences{batch_label}:"]
+    text_lines += [f"- {job['title']} ({job.get('location') or 'location n/a'})" for job in jobs]
     text_lines.append(f"Manage your job alert preferences: {preferences_url()}")
     return send_app_email(
         user_email,
-        subject=f"{len(jobs)} new jobs matching your preferences",
+        subject=f"{len(jobs)} new jobs matching your preferences{batch_label}",
         html_content=html_content,
         text_content="\n".join(text_lines),
     )
 
 
 def flush_job_notification_outbox() -> None:
-    """Send one digest per user for everything queued since the last flush."""
+    """Send complete, preference-filtered email batches for queued jobs."""
     if not mongodb_enabled or job_notification_outbox_collection is None or locks_collection is None:
         return
     if not _acquire_lease("job_notification_digest", JOB_NOTIFICATION_LEASE_SECONDS):
@@ -1414,39 +1411,44 @@ def flush_job_notification_outbox() -> None:
             if matched:
                 deliveries.append((user_email, prefs, matched))
 
-        def deliver(user_email: str, prefs: dict, matched: List[dict]) -> bool:
-            email_sent = False
-            if prefs.get("email_notifications", True):
-                try:
-                    email_sent = send_job_digest_email(user_email, matched)
-                except Exception as e:
-                    print(f"[JobDigest] Email to {user_email} failed: {e}")
-            if notifications_collection is not None:
-                created_at = datetime.now().isoformat()
-                notifications_collection.insert_many([
-                    {
-                        "id": str(uuid4()),
-                        "type": "job_posted",
-                        "job_id": job["id"],
-                        "job_title": job["title"],
-                        "user_email": user_email,
-                        "email_sent": email_sent,
-                        "digest_size": len(matched),
-                        "source": "digest",
-                        "created_at": created_at,
-                        "read": False,
-                    }
-                    for job in matched
-                ])
-            return email_sent
+        def deliver(user_email: str, prefs: dict, matched: List[dict]) -> int:
+            total_batches = (len(matched) + JOB_NOTIFICATION_EMAIL_BATCH_SIZE - 1) // JOB_NOTIFICATION_EMAIL_BATCH_SIZE
+            sent_count = 0
+            for batch_number, start in enumerate(range(0, len(matched), JOB_NOTIFICATION_EMAIL_BATCH_SIZE), 1):
+                batch = matched[start:start + JOB_NOTIFICATION_EMAIL_BATCH_SIZE]
+                email_sent = False
+                if prefs.get("email_notifications", True):
+                    try:
+                        email_sent = send_job_digest_email(user_email, batch, batch_number, total_batches)
+                    except Exception as e:
+                        print(f"[JobDigest] Email to {user_email} failed for batch {batch_number}: {e}")
+                if notifications_collection is not None:
+                    created_at = datetime.now().isoformat()
+                    notifications_collection.insert_many([
+                        {
+                            "id": str(uuid4()),
+                            "type": "job_posted",
+                            "job_id": job["id"],
+                            "job_title": job["title"],
+                            "user_email": user_email,
+                            "email_sent": email_sent,
+                            "digest_size": len(batch),
+                            "source": "digest",
+                            "created_at": created_at,
+                            "read": False,
+                        }
+                        for job in batch
+                    ])
+                sent_count += int(bool(email_sent))
+            return sent_count
 
         emails_sent = 0
         if deliveries:
             # Bounded parallelism: fast enough for many users without tripping
             # SendGrid rate limits or starving the API's own threadpool.
             with ThreadPoolExecutor(max_workers=JOB_NOTIFICATION_SEND_CONCURRENCY) as pool:
-                for sent in pool.map(lambda d: deliver(*d), deliveries):
-                    emails_sent += int(bool(sent))
+                for sent in pool.map(lambda delivery: deliver(*delivery), deliveries):
+                    emails_sent += sent
 
         job_notification_outbox_collection.update_many(
             {"_id": {"$in": [doc["_id"] for doc in pending]}},
