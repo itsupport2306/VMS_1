@@ -20,7 +20,7 @@ A comprehensive Vendor Management System (VMS) that connects to ATS APIs to fetc
 - Only one API worker sends per cycle (MongoDB lease), so users never get duplicates.
 
 ### 3. Job closure alerts
-- **Closure emails and in-app notifications**: when a tracked job goes from Open/Active to Closed, every vendor is emailed and gets a bell notification. One notification per user per job.
+- **Closure emails and in-app notifications**: when a tracked job goes from Open/Active to Closed, each vendor gets a bell notification for that job. Closures in the same clock minute share one email per vendor, listing each job title and ID. The sender processes completed minutes after a brief grace period and retries pending batches after a delivery failure.
 - **Notification bell**: list notifications, mark one as read, or mark all as read (`GET /api/notifications`, `PATCH /api/notifications/{id}/read`, `PATCH /api/notifications/read-all`).
 - **Circuit breaker**: if more jobs than `JOB_CLOSURE_PER_RUN_CAP` (default 25) close in one run, nothing is sent and the event is written to an audit collection.
 - **Dry-run mode**: with `JOB_CLOSURE_NOTIFICATIONS_ENABLED` off, closures are only logged.

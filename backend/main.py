@@ -34,6 +34,8 @@ from pymongo.errors import DuplicateKeyError
 from pymongo.server_api import ServerApi
 from bson.objectid import ObjectId
 
+from backend.closure_digest import LocalClosureQueue, MongoClosureQueue, deliver_closure_emails
+
 # Load environment variables
 load_dotenv()
 
@@ -97,6 +99,8 @@ def ensure_mongodb_indexes() -> None:
         ("notifications.user_created", notifications_collection, [("user_email", 1), ("created_at", -1)], {"name": "notifications_user_created_idx"}),
         ("notifications.user_read", notifications_collection, [("user_email", 1), ("read", 1)], {"name": "notifications_user_read_idx"}),
         ("notifications.type_job_user", notifications_collection, [("type", 1), ("job_id", 1), ("user_email", 1)], {"name": "notifications_type_job_user_idx"}),
+        ("notifications.closure_due", notifications_collection, "closure_due", {"name": "closure_due_idx", "sparse": True}),
+        ("notifications.closure_claim", notifications_collection, "closure_claim", {"name": "closure_claim_idx", "sparse": True}),
         ("submission_logs.submitted_at", submission_logs_collection, [("submitted_at", -1)], {"name": "submission_logs_submitted_at_idx"}),
         ("activity_logs.organisation_time", activity_logs_collection, [("organisation_id", 1), ("occurred_at", -1)], {"name": "activity_logs_organisation_time_idx"}),
         ("activity_logs.occurred_at", activity_logs_collection, [("occurred_at", -1)], {"name": "activity_logs_occurred_at_idx"}),
@@ -898,9 +902,14 @@ def notify_job_closures(transitions: List[dict], source: str = "ceipal") -> None
             })
         return
 
+    detected_at = datetime.now(timezone.utc)
+    minute = int(detected_at.timestamp()) // 60 * 60
     recipients = sorted(
         {u.lower() for u in get_whitelisted_emails(force_refresh=True) if u.lower() != ADMIN_EMAIL.lower()}
     )
+
+    if JOB_CLOSURE_NOTIFICATIONS_ENABLED:
+        closure_email_queue.enqueue(transitions, recipients, minute, detected_at.astimezone().replace(tzinfo=None).isoformat())
 
     for t in transitions:
         job_id = t["job_id"]
@@ -924,70 +933,18 @@ def notify_job_closures(transitions: List[dict], source: str = "ceipal") -> None
                 closure_audit_collection.insert_one(audit_doc)
             continue
 
-        sent_count = 0
-        for user_email in recipients:
-            if notifications_collection is not None:
-                existing = notifications_collection.find_one({
-                    "type": "job_closed",
-                    "job_id": job_id,
-                    "user_email": user_email,
-                })
-                if existing:
-                    continue
-            email_sent = send_job_closure_notification_email(user_email, title, job_id)
-            if notifications_collection is not None:
-                notifications_collection.insert_one({
-                    "id": str(uuid4()),
-                    "type": "job_closed",
-                    "job_id": job_id,
-                    "job_title": title,
-                    "user_email": user_email,
-                    "email_sent": email_sent,
-                    "created_at": datetime.now().isoformat(),
-                    "read": False,
-                })
-            if email_sent:
-                sent_count += 1
-
-        audit_doc["emails_sent"] = sent_count
         if closure_audit_collection is not None:
+            audit_doc["email_batch_minute"] = minute
             closure_audit_collection.insert_one(audit_doc)
-        print(f"[ClosureDetector] Notified ({source}) {sent_count}/{len(recipients)} users about closure of {job_id}")
 
 
-def send_job_closure_notification_email(user_email: str, job_title: str, job_id: str) -> bool:
-    """Send a single job-closure notification email via SendGrid."""
-    if not SENDGRID_API_KEY:
-        print(f"[Email] SendGrid not configured — cannot send closure notification to {user_email}")
-        return False
-    try:
-        from sendgrid import SendGridAPIClient
-        from sendgrid.helpers.mail import Mail
-
-        html_content = f'''
-            <h2>Job Closure Notification</h2>
-            <p>The following job has been <strong>closed</strong> and is no longer accepting submissions.</p>
-            <table style="border-collapse: collapse; width: 100%; max-width: 600px;">
-                <tr><td style="padding: 8px; border: 1px solid #ddd; font-weight: bold;">Job Title:</td><td style="padding: 8px; border: 1px solid #ddd;">{job_title}</td></tr>
-                <tr><td style="padding: 8px; border: 1px solid #ddd; font-weight: bold;">Job ID:</td><td style="padding: 8px; border: 1px solid #ddd;">{job_id}</td></tr>
-            </table>
-            <p style="color: #666; font-size: 12px; margin-top: 30px;">
-                This is an automated notification from the Vendor Management System.<br>
-                For questions, please contact admin@radixsol.com
-            </p>
-        '''
-        message = Mail(
-            from_email=SENDGRID_FROM_EMAIL,
-            to_emails=user_email,
-            subject=f'Job Closed: {job_title}',
-            html_content=html_content,
-        )
-        sg = SendGridAPIClient(SENDGRID_API_KEY)
-        response = sg.send(message)
-        return response.status_code == 202
-    except Exception as e:
-        print(f"[Email] Error sending closure notification to {user_email}: {e}")
-        return False
+async def closure_email_loop() -> None:
+    while True:
+        try:
+            await asyncio.to_thread(deliver_closure_emails, closure_email_queue, send_sendgrid_email)
+        except Exception as e:
+            print(f"[ClosureDigest] Could not process pending emails: {e}")
+        await asyncio.sleep(5)
 
 
 def send_job_posted_notification_email(
@@ -2534,6 +2491,8 @@ async def startup_event():
         asyncio.create_task(run_startup_purge())
         print(f"[Startup] Job notification digest every {JOB_NOTIFICATION_DIGEST_SECONDS}s")
         asyncio.create_task(job_notification_digest_loop())
+    if JOB_CLOSURE_NOTIFICATIONS_ENABLED:
+        asyncio.create_task(closure_email_loop())
     if JOB_STATUS_REPORT_ENABLED and JOB_STATUS_REPORT_RECIPIENTS:
         print(f"[Startup] Job status report to {', '.join(JOB_STATUS_REPORT_RECIPIENTS)} every {JOB_STATUS_REPORT_SECONDS}s")
         asyncio.create_task(job_status_report_loop())
@@ -2616,6 +2575,12 @@ MANUAL_JOBS_FILE = os.path.join(DATA_DIR, "manual_jobs.json")
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 os.makedirs(DATA_DIR, exist_ok=True)
 os.makedirs(EXCEL_UPLOAD_DIR, exist_ok=True)
+
+closure_email_queue = (
+    MongoClosureQueue(notifications_collection, _acquire_lease, _release_lease)
+    if notifications_collection is not None and locks_collection is not None
+    else LocalClosureQueue(DATA_DIR)
+)
 
 
 def uploaded_excel_files() -> List[str]:
